@@ -12,6 +12,10 @@
       url = "github:nix-community/naersk";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    git-hooks = {
+      url = "github:cachix/git-hooks.nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -21,6 +25,7 @@
       flake-utils,
       fenix,
       naersk,
+      git-hooks,
     }:
     flake-utils.lib.eachDefaultSystem (
       system:
@@ -30,6 +35,46 @@
           overlays = [ fenix.overlays.default ];
         };
         lib = pkgs.lib;
+
+        rustToolchain = pkgs.fenix.complete.withComponents [
+          "cargo"
+          "clippy"
+          "rust-src"
+          "rustc"
+          "rustfmt"
+          "rust-analyzer"
+        ];
+        rustFiles = "\\.rs$|(^|/)Cargo\\.(toml|lock)$";
+        # Installed by the dev shell's hook in whatever clone enters it.
+        hooks = git-hooks.lib.${system}.run {
+          src = ./.;
+          hooks = {
+            clippy = {
+              enable = true;
+              name = "clippy";
+              entry = "${rustToolchain}/bin/cargo clippy --all-targets --all-features -- -D warnings";
+              files = rustFiles;
+              pass_filenames = false;
+              language = "system";
+            };
+            # Formats in place: the commit fails once, and passes after the formatted files are added.
+            rustfmt = {
+              enable = true;
+              name = "rustfmt";
+              entry = "${rustToolchain}/bin/cargo fmt";
+              files = rustFiles;
+              pass_filenames = false;
+              language = "system";
+            };
+            rumdl = {
+              enable = true;
+              name = "rumdl";
+              entry = "${pkgs.rumdl}/bin/rumdl check";
+              files = "\\.md$";
+              language = "system";
+            };
+          };
+        };
 
         buildForTarget = import ./cross-build.nix {
           inherit nixpkgs;
@@ -87,25 +132,22 @@
           };
         };
         devShells.default = pkgs.mkShell {
+          shellHook = hooks.shellHook;
           # the Makefile checks it to know it already runs inside this shell
           TRAEFIK_PROVIDER_DEV_SHELL = "1";
-          nativeBuildInputs = with pkgs; [
-            (pkgs.fenix.complete.withComponents [
-              "cargo"
-              "clippy"
-              "rust-src"
-              "rustc"
-              "rustfmt"
-              "rust-analyzer"
-            ])
-            cargo-nextest
-            rumdl
-            yq-go
-            gnumake
-            zbus-xmlgen
-            forgejo-runner
-            cachix
-          ];
+          nativeBuildInputs =
+            with pkgs;
+            [
+              rustToolchain
+              cargo-nextest
+              rumdl
+              yq-go
+              gnumake
+              zbus-xmlgen
+              forgejo-runner
+              cachix
+            ]
+            ++ hooks.enabledPackages;
         };
         formatter = pkgs.nixpkgs-fmt;
       }

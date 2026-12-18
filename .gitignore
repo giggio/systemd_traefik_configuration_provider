@@ -5,3 +5,4 @@ test
 result
 .secrets
 .rumdl_cache
+.pre-commit-config.yaml
