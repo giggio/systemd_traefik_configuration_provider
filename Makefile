@@ -1,4 +1,4 @@
-.PHONY: default build test clean run build_ci lint lint_md check_nix e2e e2e_no_kvm build_release release build_x86_64 build_aarch64
+.PHONY: default build test clean run build_ci lint lint_md check_nix e2e e2e_no_kvm build_release release build_x86_64 build_aarch64 cache
 
 amd64_target := x86_64
 arm64_target := aarch64
@@ -62,3 +62,7 @@ build_x86_64: target/tmp/$(binary)_$(amd64_target)
 build_aarch64: target/tmp/$(binary)_$(arm64_target)
 
 release: build_x86_64 build_aarch64
+
+cache:
+	nix build .#$(amd64_target) --no-link --print-out-paths | $(dev_shell) cachix push giggio
+	nix build .#$(arm64_target) --no-link --print-out-paths | $(dev_shell) cachix push giggio

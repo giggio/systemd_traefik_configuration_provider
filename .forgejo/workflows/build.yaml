@@ -28,22 +28,17 @@ jobs:
     name: cargo build
     runs-on: docker
     container:
-      # derived from nixos/nix:2.35.2
       image: giggio/nixaction
     steps:
       - uses: actions/checkout@v4
-      - name: Set user for Cachix
-        run: echo "USER=root" >> $GITHUB_ENV
-      - name: Set up cache
-        uses: https://github.com/cachix/cachix-action.git@v15
-        with:
-          name: giggio
-          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
-      - run: |
-          echo -e 'experimental-features = nix-command flakes' >> /etc/nix/nix.conf
-          echo "Starting nix development environment..."
+      - name: Configure nix
+        run: |
+          {
+            echo 'experimental-features = nix-command flakes'
+            echo 'extra-substituters = https://giggio.cachix.org'
+            echo 'extra-trusted-public-keys = giggio.cachix.org-1:tQj1tycqJC9sddUDBoGHjGIBA6wSPccmciaeLOLnhG8='
+          } >> /etc/nix/nix.conf
           nix print-dev-env . --verbose
-        name: Configure nix
       - name: Test and lint x86_64
         run: make check_nix
       - name: End-to-end test (emulated, no KVM)
@@ -54,3 +49,11 @@ jobs:
         run: make build_x86_64
       - name: Build aarch64
         run: make build_aarch64
+      # pull requests from forks do not get the token
+      - name: Push the packages to cachix
+        if: forgejo.event_name != 'pull_request'
+        env:
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+        run: |
+          source <(nix print-dev-env)
+          make cache
