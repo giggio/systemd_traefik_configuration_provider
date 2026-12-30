@@ -42,7 +42,7 @@ section. Each `Label=` in that section is a Traefik label, in the same format us
 `traefik.` is removed, the rest becomes the YAML tree (`a.b[0].c=value` works as it does in Docker labels).
 
 For every tracked unit that is running there is a `<unit name>.yml` file in the output directory, and it is removed
-when the unit stops. The files are updated when:
+when the unit stops. A unit that is reloading is still running. The files are updated when:
 
 * a unit starts or stops;
 * a new unit shows up (e.g. it was just installed);

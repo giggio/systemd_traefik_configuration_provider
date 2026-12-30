@@ -97,6 +97,12 @@ impl IgnoredUnits {
     }
 }
 
+/// Whether an ActiveState means the unit is up. A unit stays up while it reloads its
+/// configuration (`reloading`) or while systemd refreshes its mounts (`refreshing`).
+fn is_running_state(active_state: &str) -> bool {
+    matches!(active_state, "active" | "reloading" | "refreshing")
+}
+
 enum UnitSignal {
     New(NewUnitArgs),
     Reloaded,
@@ -398,9 +404,13 @@ impl DBusContext<'static> {
             .map(|(name, object_path)| async move {
                 let creation = self.create_unit(name.clone(), object_path).await;
                 let started = match &creation {
-                    UnitCreation::Tracked(unit_data) => {
-                        Some(unit_data.proxy.active_state().await.map(|s| s == "active"))
-                    }
+                    UnitCreation::Tracked(unit_data) => Some(
+                        unit_data
+                            .proxy
+                            .active_state()
+                            .await
+                            .map(|s| is_running_state(&s)),
+                    ),
                     _ => None,
                 };
                 (name, creation, started)
@@ -607,7 +617,7 @@ impl<'a> DBusContext<'a> {
             .await?
             .active_state()
             .await?;
-        Ok(state == "active")
+        Ok(is_running_state(&state))
     }
 
     pub async fn get_traefik_yaml_config_from_configuration_files(
@@ -718,7 +728,7 @@ impl<'a> DBusContext<'a> {
                 Ok(state) => {
                     let job = JobEvent {
                         unit_name: unit_name.clone(),
-                        started: state == "active",
+                        started: is_running_state(&state),
                     };
                     trace!("New job: {:?}", job);
                     Some(job)
@@ -980,6 +990,22 @@ mod tests {
             .unwrap();
 
         assert!(!is_running);
+    }
+
+    #[test]
+    fn test_a_unit_is_running_while_it_reloads() {
+        for state in ["active", "reloading", "refreshing"] {
+            assert!(is_running_state(state), "{state}");
+        }
+        for state in [
+            "inactive",
+            "failed",
+            "activating",
+            "deactivating",
+            "maintenance",
+        ] {
+            assert!(!is_running_state(state), "{state}");
+        }
     }
 
     #[tokio::test]
