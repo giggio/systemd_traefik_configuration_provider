@@ -48,7 +48,7 @@ pub struct JobEvent {
 /// What the unit watcher asks the main loop to do.
 #[derive(Debug, PartialEq)]
 pub enum WatchEvent {
-    /// Follow the ActiveState of a newly tracked unit.
+    /// Follow the ActiveState of a tracked unit, unless it is already followed.
     Watch(String),
     /// Generate or remove a unit's yaml without an ActiveState change, e.g. after a reload.
     Job(JobEvent),
@@ -436,8 +436,9 @@ impl DBusContext<'static> {
                         .insert(name.clone(), Arc::new(unit_data));
                     if !was_tracked {
                         info!("Unit {} now has Traefik config", name);
-                        send_watch_event(tx_watch_events, WatchEvent::Watch(name.clone())).await;
                     }
+                    // sent for units already tracked too, as following them may have failed
+                    send_watch_event(tx_watch_events, WatchEvent::Watch(name.clone())).await;
                     let job = JobEvent {
                         unit_name: name,
                         started,
@@ -470,15 +471,18 @@ impl DBusContext<'static> {
         mut rx_watch_events: tokio::sync::mpsc::Receiver<WatchEvent>,
     ) -> Result<()> {
         let units = watched_map.read().await.keys().cloned().collect::<Vec<_>>();
-        let mut streamed_units = units.iter().cloned().collect::<HashSet<_>>();
         let initial_watched_units_count = units.len();
         debug!("Watching {} units.", initial_watched_units_count);
-        let streams_of_changes = units
+        let (mut streamed_units, streams_of_changes): (HashSet<_>, Vec<_>) = units
             .into_iter()
-            .async_map(|unit_name| async move { self.create_changes_stream(unit_name).await })
+            .async_map(|unit_name| async move {
+                let stream = self.create_changes_stream(unit_name.clone()).await?;
+                Some((unit_name, stream))
+            })
             .await
             .into_iter()
-            .flatten();
+            .flatten()
+            .unzip();
         let mut changes_stream = futures::stream::select_all(streams_of_changes);
         let mut has_streams = !changes_stream.is_empty();
         loop {
@@ -486,14 +490,17 @@ impl DBusContext<'static> {
                 event = rx_watch_events.recv() => {
                     match event {
                         Some(WatchEvent::Watch(unit_name)) => {
-                            if !streamed_units.insert(unit_name.clone()) {
+                            if streamed_units.contains(&unit_name) {
                                 trace!("Already following state of unit {}", unit_name);
                                 continue;
                             }
+                            let Some(stream) = self.create_changes_stream(unit_name.clone()).await else {
+                                continue;
+                            };
                             info!("New unit being watched: {}", unit_name);
-                            let new_unit_changes_stream = self.create_changes_stream(unit_name).await;
-                            changes_stream.extend(new_unit_changes_stream);
-                            has_streams = !changes_stream.is_empty();
+                            streamed_units.insert(unit_name);
+                            changes_stream.push(stream);
+                            has_streams = true;
                         }
                         Some(WatchEvent::Job(job)) => send_job(&tx_new_job_event, job).await?,
                         None => anyhow::bail!("the unit watcher stopped"),
@@ -831,6 +838,9 @@ impl SystemdUnit for RealSystemdUnit<'static> {
         &self,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<String>> + Send>>> {
         let stream = self.proxy.receive_active_state_changed().await;
+        // zbus only logs a failure to start following the property, and the stream then never
+        // yields; reading the property returns that error
+        self.proxy.active_state().await?;
         Ok(Box::pin(stream.then(|msg| async move {
             let v = msg.get().await.map_err(|e| anyhow::anyhow!(e))?;
             Ok(v)
@@ -1548,6 +1558,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_get_messages_follows_a_unit_after_failing_to() {
+        // the first attempt is for the unit already in the map, the second for the first Watch
+        let (tx_job, mut rx_job) = tokio::sync::mpsc::channel(10);
+        let (tx_watch_events, rx_watch_events) = tokio::sync::mpsc::channel(10);
+        let mut mock_manager = MockSystemdManager::new();
+        mock_manager
+            .expect_load_unit()
+            .times(2)
+            .returning(|_| Err(anyhow::anyhow!("transient failure")));
+        mock_manager
+            .expect_load_unit()
+            .times(1)
+            .returning(|_| Ok("/obj/web".to_string()));
+        mock_manager.expect_get_unit().times(1).returning(|_| {
+            let mut u = MockSystemdUnit::new();
+            u.expect_receive_active_state_changed().return_once(|| {
+                Ok(Box::pin(
+                    futures::stream::iter([Ok("active".to_string())])
+                        .chain(futures::stream::pending()),
+                ))
+            });
+            Ok(Box::new(u))
+        });
+        let context =
+            DBusContext::new_test_context(Arc::new(mock_manager), Arc::new(MockFileSystem::new()));
+        let units_lock = Arc::new(RwLock::new(HashMap::from([(
+            "web.service".to_string(),
+            Arc::new(UnitData::new_test(
+                "web.service",
+                Box::new(MockSystemdUnit::new()),
+            )),
+        )])));
+        for _ in 0..3 {
+            tx_watch_events
+                .send(WatchEvent::Watch("web.service".to_string()))
+                .await
+                .unwrap();
+        }
+        let handle = tokio::spawn(async move {
+            context
+                .get_messages(tx_job, units_lock, rx_watch_events)
+                .await
+        });
+
+        let job = tokio::time::timeout(tokio::time::Duration::from_secs(2), rx_job.recv())
+            .await
+            .expect("the unit was not followed after the failures")
+            .unwrap();
+        assert_eq!(
+            job,
+            JobEvent {
+                unit_name: "web.service".to_string(),
+                started: true,
+            }
+        );
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_real_unit_fails_to_follow_a_state_it_cannot_read() {
+        let (server_stream, client_stream) = std::os::unix::net::UnixStream::pair().unwrap();
+        let server = zbus::connection::Builder::async_io_unix_stream(server_stream)
+            .server(zbus::Guid::generate())
+            .unwrap()
+            .p2p()
+            .build();
+        let client = zbus::connection::Builder::async_io_unix_stream(client_stream)
+            .p2p()
+            .build();
+        let (server, client) = futures::try_join!(server, client).unwrap();
+        // starts answering calls, with an error as there is no object to call
+        let _object_server = server.object_server();
+        let unit = RealSystemdUnit {
+            proxy: crate::unit::UnitProxy::builder(&client)
+                .path("/org/freedesktop/systemd1/unit/web_2eservice")
+                .unwrap()
+                .build()
+                .await
+                .unwrap(),
+        };
+
+        let stream = tokio::time::timeout(
+            tokio::time::Duration::from_secs(2),
+            unit.receive_active_state_changed(),
+        )
+        .await
+        .expect("no answer to the state read");
+
+        assert!(stream.is_err());
+    }
+
+    #[tokio::test]
     async fn test_get_messages_fails_when_job_processing_stopped() {
         let (tx_job, rx_job) = tokio::sync::mpsc::channel(10);
         drop(rx_job);
@@ -1650,7 +1752,7 @@ mod tests {
         tx_reloading.unbounded_send(Ok(false)).unwrap();
 
         let mut events = vec![];
-        for _ in 0..4 {
+        for _ in 0..5 {
             let event = tokio::time::timeout(
                 tokio::time::Duration::from_millis(500),
                 rx_watch_events.recv(),
@@ -1669,6 +1771,7 @@ mod tests {
         for expected in [
             WatchEvent::Watch("gaining.service".to_string()),
             job("gaining.service", true),
+            WatchEvent::Watch("keeping.service".to_string()),
             job("keeping.service", true),
             job("losing.service", false),
         ] {
@@ -2028,7 +2131,8 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         tx_reloading.unbounded_send(Ok(false)).unwrap();
 
-        for _ in 0..2 {
+        let mut jobs = 0;
+        while jobs < 2 {
             let event = tokio::time::timeout(
                 tokio::time::Duration::from_millis(500),
                 rx_watch_events.recv(),
@@ -2036,10 +2140,10 @@ mod tests {
             .await
             .expect("the units were inspected one at a time")
             .unwrap();
-            assert!(matches!(
-                event,
-                WatchEvent::Job(JobEvent { started: true, .. })
-            ));
+            if let WatchEvent::Job(job) = event {
+                assert!(job.started);
+                jobs += 1;
+            }
         }
         for h in handles {
             h.abort();
