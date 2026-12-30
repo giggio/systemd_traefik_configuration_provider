@@ -110,17 +110,17 @@ pub async fn process_service_change_messages(
     let traefik_dir = traefik_dir.to_owned();
     let handle = tokio::spawn(async move {
         while let Some(job) = rx.recv().await {
-            let result = if job.started {
-                let unit_data = watched.read().await.get(&job.unit_name).cloned();
-                let Some(unit_data) = unit_data else {
-                    debug!(
-                        "Not generating yaml for unit {}, it is not tracked.",
-                        job.unit_name
-                    );
-                    continue;
-                };
-                handle_service_state_changed(&dbus, true, &unit_data, fs.as_ref(), &traefik_dir)
+            let unit_data = watched.read().await.get(&job.unit_name).cloned();
+            let result = if let Some(unit_data) = unit_data {
+                let started = current_state(&dbus, &job).await;
+                handle_service_state_changed(&dbus, started, &unit_data, fs.as_ref(), &traefik_dir)
                     .await
+            } else if job.started {
+                debug!(
+                    "Not generating yaml for unit {}, it is not tracked.",
+                    job.unit_name
+                );
+                continue;
             } else {
                 // a unit dropped from tracking (e.g. lost its Traefik config) still needs its
                 // yaml removed, so this does not depend on the unit data
@@ -134,6 +134,22 @@ pub async fn process_service_change_messages(
         }
     });
     Ok((tx, handle))
+}
+
+/// Whether the unit of a job is running now. The state in the job can be older than the last one
+/// handled: the check after a daemon-reload reads the state of every unit before it reports any,
+/// and a unit can start or stop in between. No other job would come to correct the yaml.
+async fn current_state(dbus: &DBusContext<'_>, job: &JobEvent) -> bool {
+    match dbus.is_unit_running(job.unit_name.clone()).await {
+        Ok(running) => running,
+        Err(e) => {
+            error!(
+                "Error checking if unit {} is running, using the state it was reported with: {:#}",
+                job.unit_name, e
+            );
+            job.started
+        }
+    }
 }
 
 pub async fn handle_service_state_changed(
@@ -295,6 +311,21 @@ mod tests {
         }
     }
 
+    /// A systemd where every unit is in the same state.
+    fn manager_with_units_in_state(state: &'static str) -> Arc<crate::dbus::MockSystemdManager> {
+        let mut manager = crate::dbus::MockSystemdManager::new();
+        manager
+            .expect_load_unit()
+            .returning(|name| Ok(format!("/obj/{name}")));
+        manager.expect_get_unit().returning(move |_| {
+            let mut unit = crate::dbus::MockSystemdUnit::new();
+            unit.expect_active_state()
+                .returning(move || Ok(state.to_string()));
+            Ok(Box::new(unit))
+        });
+        Arc::new(manager)
+    }
+
     #[tokio::test]
     async fn test_processing_a_job_does_not_hold_the_units_lock_during_dbus_calls() {
         let (tx_entered, rx_entered) = tokio::sync::oneshot::channel();
@@ -310,10 +341,7 @@ mod tests {
             ),
         ])));
         let fs = Arc::new(MockFileSystem::new());
-        let dbus = DBusContext::new_test_context(
-            Arc::new(crate::dbus::MockSystemdManager::new()),
-            fs.clone(),
-        );
+        let dbus = DBusContext::new_test_context(manager_with_units_in_state("active"), fs.clone());
         let (tx, handle) =
             process_service_change_messages(watched.clone(), dbus, fs, Path::new("/traefik"))
                 .await
@@ -354,10 +382,7 @@ mod tests {
                 Arc::new(UnitData::new_test("web.service", Box::new(unit))),
             ),
         ])));
-        let dbus = DBusContext::new_test_context(
-            Arc::new(crate::dbus::MockSystemdManager::new()),
-            fs.clone(),
-        );
+        let dbus = DBusContext::new_test_context(manager_with_units_in_state("active"), fs.clone());
         let (tx, handle) =
             process_service_change_messages(watched, dbus, fs.clone(), Path::new("/traefik"))
                 .await
@@ -475,10 +500,7 @@ mod tests {
         let fs = Arc::new(MockFileSystem::new());
         fs.add_file("/units/broken.service", "[X-Traefik]\nLabel=no_equals_sign");
         fs.add_file("/units/web.service", "[X-Traefik]\nLabel=traefik.a=1");
-        let dbus = DBusContext::new_test_context(
-            Arc::new(crate::dbus::MockSystemdManager::new()),
-            fs.clone(),
-        );
+        let dbus = DBusContext::new_test_context(manager_with_units_in_state("active"), fs.clone());
         let watched = watched_units([
             unit_with_fragment("/units/broken.service"),
             unit_with_fragment("/units/web.service"),
@@ -505,6 +527,53 @@ mod tests {
             fs.get_file_content("/traefik/web.service.yml").unwrap(),
             format!("{GENERATED_MARKER}a: 1\n")
         );
+    }
+
+    /// Processes one job of a tracked unit whose yaml exists, and tells if it still does.
+    async fn yaml_remains_after_job(
+        manager: Arc<crate::dbus::MockSystemdManager>,
+        started: bool,
+    ) -> bool {
+        let fs = Arc::new(MockFileSystem::new());
+        fs.add_file("/units/web.service", "[X-Traefik]\nLabel=traefik.a=1");
+        fs.add_file("/traefik/web.service.yml", GENERATED_MARKER);
+        let dbus = DBusContext::new_test_context(manager, fs.clone());
+        let (tx, handle) = process_service_change_messages(
+            watched_units([unit_with_fragment("/units/web.service")]),
+            dbus,
+            fs.clone(),
+            Path::new("/traefik"),
+        )
+        .await
+        .unwrap();
+        tx.send(JobEvent {
+            unit_name: "web.service".to_string(),
+            started,
+        })
+        .await
+        .unwrap();
+        drop(tx);
+        handle.await.unwrap();
+        fs.file_exists_in_memory("/traefik/web.service.yml")
+    }
+
+    #[tokio::test]
+    async fn test_a_job_older_than_the_state_of_the_unit_follows_the_state() {
+        assert!(yaml_remains_after_job(manager_with_units_in_state("active"), false).await);
+        assert!(!yaml_remains_after_job(manager_with_units_in_state("inactive"), true).await);
+    }
+
+    #[tokio::test]
+    async fn test_a_job_is_trusted_when_the_state_of_the_unit_cannot_be_read() {
+        let unreadable = || {
+            let mut manager = crate::dbus::MockSystemdManager::new();
+            manager
+                .expect_load_unit()
+                .returning(|_| Err(anyhow::anyhow!("no answer")));
+            Arc::new(manager)
+        };
+        assert!(yaml_remains_after_job(unreadable(), true).await);
+        assert!(!yaml_remains_after_job(unreadable(), false).await);
     }
 
     #[tokio::test]

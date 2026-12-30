@@ -1660,6 +1660,201 @@ mod tests {
         }
     }
 
+    /// Two running units: `web`, which the test stops and starts, and `slow`, whose state can only
+    /// be read while the gate is open.
+    #[derive(Clone)]
+    struct RestartingSystemd {
+        web_state: Arc<std::sync::Mutex<&'static str>>,
+        web_state_reads: Arc<std::sync::atomic::AtomicUsize>,
+        rx_web_changes: Arc<std::sync::Mutex<Option<ActiveStateStream>>>,
+        rx_reloading: Arc<std::sync::Mutex<Option<ReloadingStream>>>,
+        rx_slow_gate: tokio::sync::watch::Receiver<bool>,
+    }
+
+    struct RestartingSystemdUnit {
+        name: String,
+        systemd: RestartingSystemd,
+    }
+
+    #[async_trait]
+    impl SystemdManager for RestartingSystemd {
+        async fn list_units(
+            &self,
+        ) -> Result<
+            Vec<(
+                String,
+                String,
+                String,
+                String,
+                String,
+                String,
+                zbus::zvariant::OwnedObjectPath,
+                u32,
+                String,
+                zbus::zvariant::OwnedObjectPath,
+            )>,
+        > {
+            Ok(["web", "slow"]
+                .map(|name| list_units_row(&format!("{name}.service"), &format!("/obj/{name}")))
+                .to_vec())
+        }
+
+        async fn subscribe(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn receive_unit_new(&self) -> Result<UnitNewStream> {
+            Ok(Box::pin(futures::stream::pending()))
+        }
+
+        async fn receive_reloading(&self) -> Result<ReloadingStream> {
+            Ok(self.rx_reloading.lock().unwrap().take().unwrap())
+        }
+
+        async fn load_unit(&self, name: &str) -> Result<String> {
+            Ok(format!("/obj/{}", name.trim_end_matches(".service")))
+        }
+
+        async fn get_unit(&self, path: String) -> Result<Box<dyn SystemdUnit>> {
+            Ok(Box::new(RestartingSystemdUnit {
+                name: path.trim_start_matches("/obj/").to_string(),
+                systemd: self.clone(),
+            }))
+        }
+    }
+
+    #[async_trait]
+    impl SystemdUnit for RestartingSystemdUnit {
+        async fn drop_in_paths(&self) -> Result<Vec<String>> {
+            Ok(vec![])
+        }
+
+        async fn fragment_path(&self) -> Result<String> {
+            Ok(format!("/units/{}", self.name))
+        }
+
+        async fn active_state(&self) -> Result<String> {
+            if self.name == "slow" {
+                self.systemd
+                    .rx_slow_gate
+                    .clone()
+                    .wait_for(|is_open| *is_open)
+                    .await?;
+                return Ok("active".to_string());
+            }
+            let state = self.systemd.web_state.lock().unwrap().to_string();
+            self.systemd
+                .web_state_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(state)
+        }
+
+        async fn receive_active_state_changed(&self) -> Result<ActiveStateStream> {
+            if self.name == "slow" {
+                return Ok(Box::pin(futures::stream::pending()));
+            }
+            Ok(self.systemd.rx_web_changes.lock().unwrap().take().unwrap())
+        }
+    }
+
+    async fn wait_until(what: &str, condition: impl Fn() -> bool) {
+        let wait = async {
+            while !condition() {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(tokio::time::Duration::from_secs(2), wait)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting until {what}"));
+    }
+
+    #[tokio::test]
+    async fn test_unit_started_during_a_reload_check_keeps_its_yaml() {
+        // a NixOS switch stops the units, reloads systemd and starts them, so the check after the
+        // reload can read a unit as stopped and only report it once it is running again
+        use crate::generation_engine::{process_service_change_messages, reconcile};
+        use std::sync::atomic::Ordering;
+        let web_yaml = "/traefik/web.service.yml";
+        let slow_yaml = "/traefik/slow.service.yml";
+        let traefik_dir = Path::new("/traefik");
+        let fs = Arc::new(MockFileSystem::new());
+        fs.add_file("/units/web", "[X-Traefik]\nLabel=traefik.a=1");
+        fs.add_file("/units/slow", "[X-Traefik]\nLabel=traefik.b=before");
+        let (tx_web_changes, rx_web_changes) =
+            futures::channel::mpsc::unbounded::<Result<String>>();
+        let (tx_reloading, rx_reloading) = futures::channel::mpsc::unbounded::<Result<bool>>();
+        let (tx_slow_gate, rx_slow_gate) = tokio::sync::watch::channel(true);
+        let systemd = RestartingSystemd {
+            web_state: Arc::new(std::sync::Mutex::new("active")),
+            web_state_reads: Arc::default(),
+            rx_web_changes: Arc::new(std::sync::Mutex::new(Some(Box::pin(rx_web_changes)))),
+            rx_reloading: Arc::new(std::sync::Mutex::new(Some(Box::pin(rx_reloading)))),
+            rx_slow_gate,
+        };
+        let set_web_state = |state: &'static str| {
+            *systemd.web_state.lock().unwrap() = state;
+            tx_web_changes
+                .unbounded_send(Ok(state.to_string()))
+                .unwrap();
+        };
+        let context = DBusContext::new_test_context(Arc::new(systemd.clone()), fs.clone());
+        let (units, mut handles, rx_watch_events) = context.load_and_watch_units().await.unwrap();
+        reconcile(&context, &units, fs.as_ref(), traefik_dir)
+            .await
+            .unwrap();
+        let (tx_job, process_handle) = process_service_change_messages(
+            units.clone(),
+            context.clone(),
+            fs.clone(),
+            traefik_dir,
+        )
+        .await
+        .unwrap();
+        handles.push(process_handle);
+        handles.push(tokio::spawn(async move {
+            context
+                .get_messages(tx_job, units, rx_watch_events)
+                .await
+                .unwrap();
+        }));
+
+        set_web_state("inactive");
+        wait_until("the yaml of the stopped unit is removed", || {
+            !fs.file_exists_in_memory(web_yaml)
+        })
+        .await;
+
+        tx_slow_gate.send(false).unwrap();
+        fs.add_file("/units/slow", "[X-Traefik]\nLabel=traefik.b=after");
+        let reads_before = systemd.web_state_reads.load(Ordering::SeqCst);
+        tx_reloading.unbounded_send(Ok(false)).unwrap();
+        wait_until("the check reads the unit as stopped", || {
+            systemd.web_state_reads.load(Ordering::SeqCst) > reads_before
+        })
+        .await;
+
+        set_web_state("active");
+        wait_until("the yaml of the started unit is written", || {
+            fs.file_exists_in_memory(web_yaml)
+        })
+        .await;
+
+        // the check ends, and reports `web` before `slow`
+        tx_slow_gate.send(true).unwrap();
+        wait_until("what the check found is handled", || {
+            fs.get_file_content(slow_yaml)
+                .is_some_and(|content| content.contains("after"))
+        })
+        .await;
+        assert!(
+            fs.file_exists_in_memory(web_yaml),
+            "a running unit lost its yaml to a state read before it started"
+        );
+        for h in handles {
+            h.abort();
+        }
+    }
+
     #[tokio::test]
     async fn test_watch_units_retries_unit_whose_inspection_failed() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1722,6 +1917,7 @@ mod tests {
     }
 
     type ReloadingStream = Pin<Box<dyn Stream<Item = Result<bool>> + Send>>;
+    type ActiveStateStream = Pin<Box<dyn Stream<Item = Result<String>> + Send>>;
 
     /// Once armed, `get_unit` only returns when two calls are waiting at the same time.
     struct BarrierSystemdManager {
